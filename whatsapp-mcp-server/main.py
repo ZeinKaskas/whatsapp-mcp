@@ -16,7 +16,37 @@ from whatsapp import (
 )
 
 # Initialize FastMCP server
-mcp = FastMCP("whatsapp")
+mcp = FastMCP("whatsapp", instructions="""
+MANDATORY PROTOCOL FOR ALL WHATSAPP OPERATIONS
+
+## Contact Resolution (REQUIRED before every send or chat lookup)
+
+1. FIRST read memory/clients/_OVERVIEW.md and memory/contractors/_OVERVIEW.md (they have name + phone + JID inline). If you find a match with a JID, use it directly.
+2. FALLBACK (only if not in overviews): check individual memory files (memory/clients/[name].md, memory/contractors/[name].md, memory/personal/), then search_contacts as last resort.
+3. RESOLVE AMBIGUITY:
+   - One exact match: proceed
+   - Multiple matches: STOP. List all matches with full name + company + phone. Ask which one.
+   - No match: STOP. Report it. Offer to search WhatsApp directly.
+   - NEVER guess on a first-name-only match if there's any ambiguity.
+
+## Auto-Send vs Confirm
+
+- Single match + imperative language ("send", "message", "tell", "wa"): send immediately, confirm after with "Sent to [Name]: [preview]"
+- Single match + "draft" OR message involves money/pricing/contracts: show preview, wait for approval
+- Multiple matches or no match: STOP, ask for clarification
+- Group chats: always confirm before sending
+- Read-only operations (check chat, read messages, search): no confirmation needed, just do it
+
+## Auto-Enrichment
+
+After any WhatsApp interaction where a contact was resolved: if the contact is NOT in the relevant overview file, add them with Full Name, Role/Company, Phone, WhatsApp JID, Email (if known).
+
+## JID Format
+
+- Personal: [country_code][number]@s.whatsapp.net (strip +, remove spaces/dashes)
+- Groups: [group_id]@g.us
+- Phone params: same format without @s.whatsapp.net
+""")
 
 @mcp.tool()
 def search_contacts(query: str) -> List[Dict[str, Any]]:

@@ -1,183 +1,182 @@
-# WhatsApp MCP Server
+# whatsapp-mcp (Zaggy fork)
 
-This is a Model Context Protocol (MCP) server for WhatsApp.
+A Model Context Protocol server for WhatsApp, so any MCP-aware agent (Claude, Cursor, your own) can read chats, search messages, download media, send text, and send files.
 
-With this you can search and read your personal Whatsapp messages (including images, videos, documents, and audio messages), search your contacts and send messages to either individuals or groups. You can also send media files including images, videos, documents, and audio messages.
+This fork is based on [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp). Full credit for the original design and code to that project. We forked it for one specific reason (see below) plus a few quality-of-life additions.
 
-It connects to your **personal WhatsApp account** directly via the Whatsapp web multidevice API (using the [whatsmeow](https://github.com/tulir/whatsmeow) library). All your messages are stored locally in a SQLite database and only sent to an LLM (such as Claude) when the agent accesses them through tools (which you control).
+## Why this fork exists
 
-Here's an example of what you can do when it's connected to Claude.
+Upstream has a silent data-loss bug on any contact whose WhatsApp account has been migrated to **LID** (Linked Identifier, Meta's privacy-preserving JID format that looks like `178507850223778@lid` instead of `12025551212@s.whatsapp.net`).
 
-![WhatsApp MCP](./example-use.png)
+What goes wrong in upstream:
+- Inbound messages from a LID-addressed contact are stored under the `@lid` chat row.
+- Outbound messages to that same contact still go through the phone-number chat row.
+- The agent queries the phone-number JID and sees zero recent replies. The contact looks silent. In reality, they have been replying all along and those messages are sitting in a different chat row with no name attached.
 
-> To get updates on this and other projects I work on [enter your email here](https://docs.google.com/forms/d/1rTF9wMBTN0vPfzWuQa2BjfGKdKIpTbyeKxhPMcEzgyI/preview)
+This fork fixes that. On every inbound event (realtime and history sync), we look up the phone-number JID via `whatsmeow.Store.LIDs.GetPNForLID()` and store under the phone JID so both sides of the conversation land in the same chat. See `whatsapp-bridge/main.go`, function `resolveToPN` and the calls in `handleMessage` / `handleHistorySync`.
 
-> *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
+The upstream has been notified. Until it lands there, use this fork.
 
-## Installation
+## What else is different from upstream
 
-### Prerequisites
+1. **Extra document mimetypes** for `send_file` (`pdf`, `doc`, `docx`, `xlsx`, `pptx`, `zip`, `txt`, `csv`). Upstream only handled the media types it recognised via generic detection.
+2. **Document `FileName` is set** in `DocumentMessage` so WhatsApp shows the original filename. Upstream left this blank, so docs arrived as "file" on the recipient's screen.
+3. **Protocol instructions baked into the MCP server** (`whatsapp-mcp-server/main.py`). Any agent that connects gets a contact-resolution protocol injected via `FastMCP(instructions=...)`: read your contact-overview files first, only fall back to `search_contacts`, never guess on first-name matches, auto-confirm imperatives but hold drafts for money messages. You can strip or rewrite the block if you have your own.
+4. **A skill wrapper file**: `skills/whatsapp-safe/SKILL.md`. Drop it into your agent's skills directory (for Claude Code that is `~/.claude/skills/`) and it enforces the same protocol deterministically before every WhatsApp tool call. Also see `skills/whatsapp-safe/README.md` for how it's meant to be wired.
+5. **Context-aware whatsmeow calls**. The upstream code still uses `client.Download(downloader)` and `container.GetFirstDevice()`. The current whatsmeow API requires a `context.Context`. We pass `context.Background()` through. No behavior change, just stops the bridge from failing to build on recent whatsmeow.
 
-- Go
-- Python 3.6+
-- Anthropic Claude Desktop app (or Cursor)
-- UV (Python package manager), install with `curl -LsSf https://astral.sh/uv/install.sh | sh`
-- FFmpeg (_optional_) - Only needed for audio messages. If you want to send audio files as playable WhatsApp voice messages, they must be in `.ogg` Opus format. With FFmpeg installed, the MCP server will automatically convert non-Opus audio files. Without FFmpeg, you can still send raw audio files using the `send_file` tool.
+## Architecture (one minute)
 
-### Steps
+```
+WhatsApp phone ↔ whatsmeow library (Go)
+                 │
+                 ▼
+           whatsapp-bridge (Go)      ← this is where the LID fix lives
+                 │  writes
+                 ▼
+           store/messages.db         ← SQLite, local, read by both sides
+                 │  reads
+                 ▼
+       whatsapp-mcp-server (Python)  ← FastMCP, exposes tools
+                 │  stdio MCP
+                 ▼
+            your agent (Claude, Cursor, etc.)
+```
 
-1. **Clone this repository**
+Two processes: a Go bridge that holds the WhatsApp session and a Python MCP server that speaks to the agent. They communicate through one SQLite file. Bridge also hosts a small HTTP API (localhost) for the Python side to send messages / download media. Don't expose that HTTP port off-box.
 
-   ```bash
-   git clone https://github.com/lharries/whatsapp-mcp.git
-   cd whatsapp-mcp
-   ```
+## Install
 
-2. **Run the WhatsApp bridge**
+Prereqs: Go 1.21+, Python 3.10+, `uv` (`curl -LsSf https://astral.sh/uv/install.sh | sh`), FFmpeg if you want to send voice messages as Opus.
 
-   Navigate to the whatsapp-bridge directory and run the Go application:
+```bash
+git clone https://github.com/ZeinKaskas/whatsapp-mcp.git
+cd whatsapp-mcp
 
-   ```bash
-   cd whatsapp-bridge
-   go run main.go
-   ```
+# 1. Build and run the bridge (Go)
+cd whatsapp-bridge
+go run main.go
+# Scan the QR code with WhatsApp on your phone. Session persists in store/whatsapp.db.
+```
 
-   The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
+In a second terminal:
 
-   After approximately 20 days, you will might need to re-authenticate.
+```bash
+# 2. Wire the MCP server into your agent
+cd ../whatsapp-mcp-server
+uv sync
+# The server itself is run BY your agent over stdio; you don't run it directly.
+```
 
-3. **Connect to the MCP server**
+Then register it with your agent of choice.
 
-   Copy the below json with the appropriate {{PATH}} values:
+### Claude Desktop (Mac)
 
-   ```json
-   {
-     "mcpServers": {
-       "whatsapp": {
-         "command": "{{PATH_TO_UV}}", // Run `which uv` and place the output here
-         "args": [
-           "--directory",
-           "{{PATH_TO_SRC}}/whatsapp-mcp/whatsapp-mcp-server", // cd into the repo, run `pwd` and enter the output here + "/whatsapp-mcp-server"
-           "run",
-           "main.py"
-         ]
-       }
-     }
-   }
-   ```
+Edit `~/Library/Application Support/Claude/claude_desktop_config.json`:
 
-   For **Claude**, save this as `claude_desktop_config.json` in your Claude Desktop configuration directory at:
+```json
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "/ABSOLUTE/PATH/TO/uv",
+      "args": [
+        "--directory",
+        "/ABSOLUTE/PATH/TO/whatsapp-mcp/whatsapp-mcp-server",
+        "run",
+        "main.py"
+      ]
+    }
+  }
+}
+```
 
-   ```
-   ~/Library/Application Support/Claude/claude_desktop_config.json
-   ```
+Run `which uv` and `pwd` to get the two paths.
 
-   For **Cursor**, save this as `mcp.json` in your Cursor configuration directory at:
+### Claude Code (CLI)
 
-   ```
-   ~/.cursor/mcp.json
-   ```
+In the project that wants WhatsApp, add to `.mcp.json`:
 
-4. **Restart Claude Desktop / Cursor**
+```json
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/ABSOLUTE/PATH/TO/whatsapp-mcp/whatsapp-mcp-server",
+        "run",
+        "main.py"
+      ]
+    }
+  }
+}
+```
 
-   Open Claude Desktop and you should now see WhatsApp as an available integration.
+### Cursor
 
-   Or restart Cursor.
+`~/.cursor/mcp.json`, same shape as Claude Desktop.
 
-### Windows Compatibility
+## Keeping the bridge running
 
-If you're running this project on Windows, be aware that `go-sqlite3` requires **CGO to be enabled** in order to compile and work properly. By default, **CGO is disabled on Windows**, so you need to explicitly enable it and have a C compiler installed.
+On Mac, the cleanest options are:
 
-#### Steps to get it working:
+- **`launchd`**: write a `.plist` in `~/Library/LaunchAgents/` that runs `go run main.go` (or the compiled binary) with `KeepAlive=true`. Load with `launchctl load`.
+- **`pm2`**: if you already use it. `pm2 start "./whatsapp-bridge" --name whatsapp-bridge --cwd /path/to/whatsapp-bridge`.
 
-1. **Install a C compiler**  
-   We recommend using [MSYS2](https://www.msys2.org/) to install a C compiler for Windows. After installing MSYS2, make sure to add the `ucrt64\bin` folder to your `PATH`.  
-   → A step-by-step guide is available [here](https://code.visualstudio.com/docs/cpp/config-mingw).
+Session cookies refresh automatically while the bridge is connected. If you stop the bridge for more than ~20 days the QR will expire and you'll rescan.
 
-2. **Enable CGO and run the app**
+## Tools the MCP server exposes
 
-   ```bash
-   cd whatsapp-bridge
-   go env -w CGO_ENABLED=1
-   go run main.go
-   ```
+(From `whatsapp-mcp-server/main.py`. Full docstrings live in the source.)
 
-Without this setup, you'll likely run into errors like:
+- `search_contacts(query)`
+- `list_messages(chat_jid, sender_phone_number, query, after, before, limit, page, include_context, context_before, context_after)`
+- `list_chats(query, limit, page, include_last_message, sort_by)`
+- `get_chat(chat_jid, include_last_message)`
+- `get_direct_chat_by_contact(sender_phone_number)`
+- `get_contact_chats(jid, limit, page)`
+- `get_last_interaction(jid)`
+- `get_message_context(message_id, before, after)`
+- `send_message(recipient, message)`
+- `send_file(recipient, media_path)`
+- `send_audio_message(recipient, media_path)`
+- `download_media(message_id, chat_jid)`
 
-> `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work.`
+## JID format, quickly
 
-## Architecture Overview
+- **DM**: `<countrycode><number>@s.whatsapp.net`, no `+`, no spaces, no dashes. Example: `12025551212@s.whatsapp.net`.
+- **Group**: `<groupid>@g.us`. Example: `120363407863765046@g.us`.
+- **LID** (what this fork makes invisible to callers): `<n>@lid`. You should never need to use this format directly. The bridge normalizes to `s.whatsapp.net` at store time. If you ever see an `@lid` JID in query results for a DM, the LID mapping was not known yet at the time the message was stored. It will correct itself as whatsmeow learns the mapping, or you can run the migration (see below).
 
-This application consists of two main components:
+## Migrating already-split historical rows
 
-1. **Go WhatsApp Bridge** (`whatsapp-bridge/`): A Go application that connects to WhatsApp's web API, handles authentication via QR code, and stores message history in SQLite. It serves as the bridge between WhatsApp and the MCP server.
+If you ran upstream before this fork, old inbound messages from LID contacts are sitting under `@lid` chat rows. Two-liner SQL to merge them after upgrading, with the bridge stopped:
 
-2. **Python MCP Server** (`whatsapp-mcp-server/`): A Python server implementing the Model Context Protocol (MCP), which provides standardized tools for Claude to interact with WhatsApp data and send/receive messages.
+```sql
+-- messages.db
+-- For each @lid chat that has a known PN mapping, copy rows over and drop the LID row.
+-- (Requires that whatsmeow's LID store has learned the mappings, which happens as soon as
+-- the bridge sees a new event from that contact on the PN address. In practice, just run
+-- the fixed bridge for a few minutes, then execute this.)
+BEGIN;
+UPDATE OR IGNORE messages
+  SET chat_jid = (SELECT pn.jid FROM chats pn WHERE pn.jid LIKE messages.sender || '@s.whatsapp.net' LIMIT 1)
+  WHERE chat_jid LIKE '%@lid'
+    AND EXISTS (SELECT 1 FROM chats WHERE jid LIKE messages.sender || '@s.whatsapp.net');
+DELETE FROM chats WHERE jid LIKE '%@lid' AND NOT EXISTS (
+  SELECT 1 FROM messages WHERE messages.chat_jid = chats.jid
+);
+COMMIT;
+```
 
-### Data Storage
+(If your LID contacts map the other direction, adapt the `sender` column heuristic. On a small history this is quicker than a proper migration.)
 
-- All message history is stored in a SQLite database within the `whatsapp-bridge/store/` directory
-- The database maintains tables for chats and messages
-- Messages are indexed for efficient searching and retrieval
+## License
 
-## Usage
+MIT, same as upstream. Upstream LICENSE retained as-is.
 
-Once connected, you can interact with your WhatsApp contacts through Claude, leveraging Claude's AI capabilities in your WhatsApp conversations.
+## Credits
 
-### MCP Tools
-
-Claude can access the following tools to interact with WhatsApp:
-
-- **search_contacts**: Search for contacts by name or phone number
-- **list_messages**: Retrieve messages with optional filters and context
-- **list_chats**: List available chats with metadata
-- **get_chat**: Get information about a specific chat
-- **get_direct_chat_by_contact**: Find a direct chat with a specific contact
-- **get_contact_chats**: List all chats involving a specific contact
-- **get_last_interaction**: Get the most recent message with a contact
-- **get_message_context**: Retrieve context around a specific message
-- **send_message**: Send a WhatsApp message to a specified phone number or group JID
-- **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
-- **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
-- **download_media**: Download media from a WhatsApp message and get the local file path
-
-### Media Handling Features
-
-The MCP server supports both sending and receiving various media types:
-
-#### Media Sending
-
-You can send various media types to your WhatsApp contacts:
-
-- **Images, Videos, Documents**: Use the `send_file` tool to share any supported media type.
-- **Voice Messages**: Use the `send_audio_message` tool to send audio files as playable WhatsApp voice messages.
-  - For optimal compatibility, audio files should be in `.ogg` Opus format.
-  - With FFmpeg installed, the system will automatically convert other audio formats (MP3, WAV, etc.) to the required format.
-  - Without FFmpeg, you can still send raw audio files using the `send_file` tool, but they won't appear as playable voice messages.
-
-#### Media Downloading
-
-By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
-
-## Technical Details
-
-1. Claude sends requests to the Python MCP server
-2. The MCP server queries the Go bridge for WhatsApp data or directly to the SQLite database
-3. The Go accesses the WhatsApp API and keeps the SQLite database up to date
-4. Data flows back through the chain to Claude
-5. When sending messages, the request flows from Claude through the MCP server to the Go bridge and to WhatsApp
-
-## Troubleshooting
-
-- If you encounter permission issues when running uv, you may need to add it to your PATH or use the full path to the executable.
-- Make sure both the Go application and the Python server are running for the integration to work properly.
-
-### Authentication Issues
-
-- **QR Code Not Displaying**: If the QR code doesn't appear, try restarting the authentication script. If issues persist, check if your terminal supports displaying QR codes.
-- **WhatsApp Already Logged In**: If your session is already active, the Go bridge will automatically reconnect without showing a QR code.
-- **Device Limit Reached**: WhatsApp limits the number of linked devices. If you reach this limit, you'll need to remove an existing device from WhatsApp on your phone (Settings > Linked Devices).
-- **No Messages Loading**: After initial authentication, it can take several minutes for your message history to load, especially if you have many chats.
-- **WhatsApp Out of Sync**: If your WhatsApp messages get out of sync with the bridge, delete both database files (`whatsapp-bridge/store/messages.db` and `whatsapp-bridge/store/whatsapp.db`) and restart the bridge to re-authenticate.
-
-For additional Claude Desktop integration troubleshooting, see the [MCP documentation](https://modelcontextprotocol.io/quickstart/server#claude-for-desktop-integration-issues). The documentation includes helpful tips for checking logs and resolving common issues.
+- Original project: [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp)
+- WhatsApp client library: [tulir/whatsmeow](https://github.com/tulir/whatsmeow)
+- Fork maintainer: [@ZeinKaskas](https://github.com/ZeinKaskas)
